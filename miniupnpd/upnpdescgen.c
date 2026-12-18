@@ -23,6 +23,9 @@
 #include "upnpurns.h"
 #include "getconnstatus.h"
 #include "macros.h"
+#ifdef ENABLE_UPNP_RELAY
+#include "upnp_relay/relay.h"
+#endif /* ENABLE_UPNP_RELAY */
 
 
 /* Event magical values codes */
@@ -1305,6 +1308,13 @@ genEventVars(int * len, const struct serviceDesc * s)
 				str = strcat_str(str, len, &tmplen, tmp);
 				break;
 			case EXTERNALIPADDRESS_MAGICALVALUE:
+#ifdef ENABLE_UPNP_RELAY
+				if (relay_public_ip_enabled()) {
+					const char * relay_ip = relay_public_ip_cached();
+					str = strcat_str(str, len, &tmplen, (relay_ip && relay_ip[0]) ? relay_ip : "0.0.0.0");
+					break;
+				}
+#endif /* ENABLE_UPNP_RELAY */
 				/* External ip address magical value */
 				if(use_ext_ip_addr)
 					str = strcat_str(str, len, &tmplen, use_ext_ip_addr);

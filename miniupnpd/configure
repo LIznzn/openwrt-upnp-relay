@@ -36,6 +36,7 @@ TESTS=1
 for argv; do
 case "$argv" in
 	--enable-udplite) ENABLE_UDPLITE=1 ;;
+	--enable-upnp-relay) UPNP_RELAY=1 ;;
 	--disable-tests) TESTS=0 ;;
 	--ipv6) IPV6=1 ;;
 	--igd2) IGD2=1 ;;
@@ -93,6 +94,7 @@ case "$argv" in
 		echo " --https-key=/path     Path to the HTTPS private key (default to ${HTTPS_KEYFILE})"
 		echo " --uda-version=x.x     Set advertised UPnP version (default to ${UPNP_VERSION_MAJOR}.${UPNP_VERSION_MINOR})"
 		echo " --enable-udplite      Enable UDPLITE (RFC 3828) support"
+		echo " --enable-upnp-relay   Enable UPnP-Relay (synchronous upstream cascade)"
 		echo " --disable-pppconn     Disable WANPPPConnection"
 		echo " --firewall=<name>     Force firewall type (nftables, iptables, pf, ipf, ipfw)"
 		echo " --libpfctl            Use libpfctl"
@@ -1148,6 +1150,14 @@ fi
 
 echo "/* uncomment if your libc is too old to include strndup() */" >> ${CONFIGFILE}
 echo "/*#define NO_STRNDUP */" >> ${CONFIGFILE}
+
+echo "/* UPnP-Relay (synchronous upstream cascade) */" >> ${CONFIGFILE}
+if [ -n "$UPNP_RELAY" ] ; then
+	echo "#define ENABLE_UPNP_RELAY" >> ${CONFIGFILE}
+	echo "UPNP_RELAY = 1" >> ${CONFIG_MK}
+else
+	echo "/*#define ENABLE_UPNP_RELAY*/" >> ${CONFIGFILE}
+fi
 
 if [ -n "$ENABLE_UDPLITE" ] && [ $ENABLE_UDPLITE -eq 1 ] ; then
 	echo "#define ENABLE_UDPLITE" >> ${CONFIGFILE}

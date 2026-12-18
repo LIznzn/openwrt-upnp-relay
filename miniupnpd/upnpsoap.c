@@ -34,6 +34,10 @@
 #include "getconnstatus.h"
 #include "upnpurns.h"
 #include "upnputils.h"
+#ifdef ENABLE_UPNP_RELAY
+#include "upnp_relay/relay.h"
+#include "upnp_relay/public_ip.h"
+#endif /* ENABLE_UPNP_RELAY */
 
 /* Make *r_host an IPv4 address: the wildcard (NULL, empty or "*") and an
  * IPv4 address stay as they are, a host name is resolved into buf and
@@ -458,6 +462,12 @@ GetNATRSIPStatus(struct upnphttp * h, const char * action, const char * ns)
 static void
 GetExternalIPAddress(struct upnphttp * h, const char * action, const char * ns)
 {
+#ifdef ENABLE_UPNP_RELAY
+	if (relay_public_ip_enabled()) {
+		public_ip_soap(h, action, ns);
+		return;
+	}
+#endif /* ENABLE_UPNP_RELAY */
 	static const char resp[] =
 		"<u:%sResponse "
 		"xmlns:u=\"%s\">"
@@ -535,6 +545,12 @@ static void
 AddPortMapping(struct upnphttp * h, const char * action, const char * ns)
 {
 	int r;
+#ifdef ENABLE_UPNP_RELAY
+	if (relay_cascade_enabled()) {
+		relay_soap_add_mapping(h, action, ns, 0);
+		return;
+	}
+#endif /* ENABLE_UPNP_RELAY */
 
 	/*static const char resp[] =
 		"<u:AddPortMappingResponse "
@@ -749,6 +765,12 @@ static void
 AddAnyPortMapping(struct upnphttp * h, const char * action, const char * ns)
 {
 	int r;
+#ifdef ENABLE_UPNP_RELAY
+	if (relay_cascade_enabled()) {
+		relay_soap_add_mapping(h, action, ns, 1);
+		return;
+	}
+#endif /* ENABLE_UPNP_RELAY */
 	static const char resp[] =
 		"<u:%sResponse "
 		"xmlns:u=\"%s\">"
@@ -1027,6 +1049,12 @@ static void
 DeletePortMapping(struct upnphttp * h, const char * action, const char * ns)
 {
 	int r;
+#ifdef ENABLE_UPNP_RELAY
+	if (relay_cascade_enabled()) {
+		relay_soap_delete_mapping(h, action, ns);
+		return;
+	}
+#endif /* ENABLE_UPNP_RELAY */
 
 	/*static const char resp[] =
 		"<u:DeletePortMappingResponse "

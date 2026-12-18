@@ -83,6 +83,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "upnputils.h"
 #include "portinuse.h"
 #include "pcp_msg_struct.h"
+#ifdef ENABLE_UPNP_RELAY
+#include "upnp_relay/relay.h"
+#endif
 #ifdef ENABLE_UPNPPINHOLE
 #include "upnppinhole.h"
 #endif /* ENABLE_UPNPPINHOLE */
@@ -153,6 +156,10 @@ typedef struct pcp_info {
 	struct in6_addr sender_ip;
 	int is_fw; /* is this firewall operation? if not, nat. */
 	char desc[64];
+#ifdef ENABLE_UPNP_RELAY
+	uint8_t relay_deferred;          /* response will be sent by the relay callback */
+	struct relay_udp_ctx relay_ctx;  /* saved UDP request context */
+#endif
 } pcp_info_t;
 
 /* getPCPOpCodeStr()
@@ -647,6 +654,20 @@ static int CheckExternalAddress(pcp_info_t* pcp_msg_info)
 			}
 		}
 	}
+#ifdef ENABLE_UPNP_RELAY
+	/* Phase 2: PCP responses advertise the same cached upstream address as
+	 * UPnP GetExternalIPAddress / NAT-PMP public address responses. */
+	{
+		const char *relay_ip = relay_public_ip_cached();
+		if (!pcp_msg_info->is_fw && relay_ip) {
+			memset(external_addr.s6_addr, 0, 10);
+			external_addr.s6_addr[10] = 0xff;
+			external_addr.s6_addr[11] = 0xff;
+			if (inet_pton(AF_INET, relay_ip, external_addr.s6_addr + 12) != 1)
+				pcp_msg_info->result_code = PCP_ERR_NETWORK_FAILURE;
+		}
+	}
+#endif
 	if (pcp_msg_info->ext_ip == NULL ||
 	    IN6_IS_ADDR_UNSPECIFIED(pcp_msg_info->ext_ip) ||
 	    (IN6_IS_ADDR_V4MAPPED(pcp_msg_info->ext_ip)
@@ -1140,11 +1161,21 @@ static int CreatePCPMap_FW(pcp_info_t *pcp_msg_info)
  * NAT64 or aware of the actual IPv4 address of the remote peer, so it
  * expresses the IPv6 address from its perspective.     */
 
+#ifdef ENABLE_UPNP_RELAY
+static int pcp_relay_map(pcp_info_t *info);
+static int pcp_relay_delete(pcp_info_t *info);
+#endif
+
 /* TODO: Support more than basic NAT44 / IPv6 firewall cases. */
 static void CreatePCPMap(pcp_info_t *pcp_msg_info)
 {
 	int r;
 
+#ifdef ENABLE_UPNP_RELAY
+	/* Phase 2: defer local commit until the upstream MAP has succeeded. */
+	if (pcp_relay_map(pcp_msg_info))
+		return;
+#endif
 	if (pcp_msg_info->is_fw)
 		r = CreatePCPMap_FW(pcp_msg_info);
 	else
@@ -1162,6 +1193,11 @@ static void CreatePCPMap(pcp_info_t *pcp_msg_info)
 
 static void DeletePCPMap(pcp_info_t *pcp_msg_info)
 {
+#ifdef ENABLE_UPNP_RELAY
+	/* Phase 2: upstream deletion completes before the local rule is removed. */
+	if (pcp_relay_delete(pcp_msg_info))
+		return;
+#endif
 	uint16_t iport = pcp_msg_info->int_port;  /* private port */
 	uint8_t  proto = pcp_msg_info->protocol;
 	int r=-1;
@@ -1242,6 +1278,263 @@ static void DeletePCPMap(pcp_info_t *pcp_msg_info)
 		pcp_msg_info->result_code = PCP_ERR_NO_RESOURCES;
 	}
 }
+
+#ifdef ENABLE_UPNP_RELAY
+/* ---------------------------------------------------------------- Phase 2 PCP relay */
+
+static void createPCPResponse(unsigned char *response, const pcp_info_t *pcp_msg_info);
+
+struct pcp_deferred {
+	pcp_info_t info;                 /* snapshot; pointers below point into it */
+	struct in6_addr int_ip;
+	struct in6_addr ext_ip;
+	struct in6_addr mapped_ip;
+	unsigned short eport;
+	int remaining;
+	uint8_t result;
+};
+
+static uint8_t
+pcp_relay_status(int status)
+{
+	if (status == 0)
+		return PCP_SUCCESS;
+	if (status == 718 || status == 729)
+		return PCP_ERR_CANNOT_PROVIDE_EXTERNAL;
+	if (status == 606 || status == 401)
+		return PCP_ERR_NOT_AUTHORIZED;
+	if (status < 0)
+		return PCP_ERR_NETWORK_FAILURE;
+	return PCP_ERR_NO_RESOURCES;
+}
+
+static void
+pcp_relay_send_response(const struct relay_udp_ctx *ctx, struct pcp_deferred *d)
+{
+	unsigned char resp[PCP_MAX_LEN];
+	int len = ctx->req_len;
+
+	if (len < PCP_MIN_LEN)
+		len = PCP_MIN_LEN;
+	else if (len > PCP_MAX_LEN)
+		len = PCP_MAX_LEN;
+	else
+		len = (len + 3) & ~3;
+	memcpy(resp, ctx->req, (size_t)len);
+	createPCPResponse(resp, &d->info);
+	if (sendto_or_schedule2(ctx->fd, resp, len, 0,
+	                        (const struct sockaddr *)ctx->peer, (socklen_t)ctx->peerlen,
+	                        ((const struct sockaddr_in6 *)ctx->receiver)->sin6_family == AF_INET6
+	                                ? (const struct sockaddr_in6 *)ctx->receiver : NULL) < 0)
+		syslog(LOG_ERR, "sendto(pcp-relay): %m");
+}
+
+static void
+pcp_relay_complete(const struct relay_udp_ctx *ctx, int status, void *opaque)
+{
+	struct pcp_deferred *d = opaque;
+	uint8_t result;
+
+	if (!d)
+		return;
+	result = pcp_relay_status(status);
+	if (d->result == PCP_SUCCESS)
+		d->result = result;
+	if (--d->remaining > 0)
+		return;
+	d->info.result_code = d->result;
+	d->info.ext_port = (d->result == PCP_SUCCESS) ? d->eport : 0;
+	pcp_relay_send_response(ctx, d);
+	free(d);
+}
+
+static struct pcp_deferred *
+pcp_relay_snapshot(const pcp_info_t *info, unsigned short eport)
+{
+	struct pcp_deferred *d = calloc(1, sizeof(*d));
+	if (!d)
+		return NULL;
+	d->info = *info;
+	memset(&d->int_ip, 0, sizeof(d->int_ip));
+	memset(&d->ext_ip, 0, sizeof(d->ext_ip));
+	memset(&d->mapped_ip, 0, sizeof(d->mapped_ip));
+	if (info->int_ip)
+		d->int_ip = *info->int_ip;
+	if (info->ext_ip)
+		d->ext_ip = *info->ext_ip;
+	if (info->mapped_ip)
+		d->mapped_ip = *info->mapped_ip;
+	d->info.int_ip = &d->int_ip;
+	d->info.ext_ip = &d->ext_ip;
+	d->info.mapped_ip = &d->mapped_ip;
+	d->info.thirdp_ip = NULL;
+#ifdef PCP_PEER
+	d->info.peer_ip = NULL;
+#endif
+	d->eport = eport;
+	d->remaining = 1;
+	return d;
+}
+
+/* Select an external port without touching the local rule table. Mirrors the
+ * native NAT44 MAP checks (ACL, same-tuple renewal, reserved PCP ports). */
+static int
+pcp_relay_pick_port(const pcp_info_t *info, unsigned short *out)
+{
+	struct in_addr addr;
+	unsigned short requested = info->ext_port;
+	unsigned short e;
+	int tries;
+
+	if (requested == 0)
+		requested = info->int_port;
+	if (requested == 0 || inet_pton(AF_INET, info->mapped_str, &addr) != 1)
+		return -1;
+	if (upnp_get_redirection_infos_by_ituple(info->int_port, info->mapped_str,
+	                                         info->protocol, &e,
+	                                         NULL, 0, NULL, 0, NULL) != 0)
+		e = requested;
+	if (e == 0)
+		e = requested;
+	for (tries = 0; tries < 65536; tries++) {
+		char iaddr_old[INET6_ADDRSTRLEN];
+		unsigned short iport_old;
+		int r;
+
+		if (info->protocol == IPPROTO_UDP && (e == 5350 || e == 5351)) {
+			if (info->pfailure_present)
+				return -2;
+			e++;
+			if (e == 0)
+				e++;
+			continue;
+		}
+		if (!check_upnp_rule_against_permissions(upnppermlist, num_upnpperm,
+		                                         e, addr, info->int_port, info->desc)) {
+			if (info->pfailure_present)
+				return -2;
+			e++;
+			if (e == 0)
+				e++;
+			continue;
+		}
+		r = get_redirect_rule(ext_if_name, e, info->protocol,
+		                      iaddr_old, sizeof(iaddr_old), &iport_old,
+		                      NULL, 0, NULL, 0, NULL, 0, 0);
+		if (r == 0 && (strcmp(iaddr_old, info->mapped_str) != 0 ||
+		               iport_old != info->int_port)) {
+			if (info->pfailure_present)
+				return -2;
+			e++;
+			if (e == 0)
+				e++;
+			continue;
+		}
+		*out = e;
+		return 0;
+	}
+	return -2;
+}
+
+/* Returns 0 = not handled (native path runs), 1 = deferred (callback replies),
+ * 2 = handled with result_code already set (immediate reply by caller). */
+static int
+pcp_relay_map(pcp_info_t *info)
+{
+	unsigned short eport = 0;
+	struct pcp_deferred *d;
+	int rc;
+
+	if (!relay_cascade_enabled() || info->opcode != PCP_OPCODE_MAP)
+		return 0;
+	if (info->is_fw) {
+		/* IPv6 firewall / non-NAT44 paths have no upstream equivalent. */
+		info->result_code = PCP_ERR_NOT_AUTHORIZED;
+		return 2;
+	}
+	rc = pcp_relay_pick_port(info, &eport);
+	if (rc < 0) {
+		info->result_code = PCP_ERR_CANNOT_PROVIDE_EXTERNAL;
+		info->ext_port = 0;
+		return 2;
+	}
+	if (info->pfailure_present && eport != info->ext_port) {
+		info->result_code = PCP_ERR_CANNOT_PROVIDE_EXTERNAL;
+		info->ext_port = 0;
+		return 2;
+	}
+	d = pcp_relay_snapshot(info, eport);
+	if (!d) {
+		info->result_code = PCP_ERR_NO_RESOURCES;
+		return 2;
+	}
+	if (!relay_udp_add(&info->relay_ctx, RELAY_ORIGIN_PCP, eport, info->protocol,
+	                   info->mapped_str, info->int_port, info->lifetime,
+	                   info->desc, info->pfailure_present,
+	                   pcp_relay_complete, d)) {
+		info->result_code = PCP_ERR_NO_RESOURCES;
+		free(d);
+		return 2;
+	}
+	info->ext_port = eport;
+	info->relay_deferred = 1;
+	syslog(LOG_INFO, "upnp-relay: PCP MAP %hu/%s -> %s:%hu pending",
+	       eport, proto_itoa(info->protocol), info->mapped_str, info->int_port);
+	return 1;
+}
+
+static int
+pcp_relay_delete(pcp_info_t *info)
+{
+	unsigned short ports[256];
+	int nports = 0, index, i;
+	struct pcp_deferred *d;
+	char iaddr2[INET6_ADDRSTRLEN];
+	unsigned short eport2, iport2;
+	int proto2;
+	char desc[64];
+	unsigned int timestamp;
+
+	if (!relay_cascade_enabled() || info->opcode != PCP_OPCODE_MAP)
+		return 0;
+	if (info->is_fw) {
+		info->result_code = PCP_ERR_NOT_AUTHORIZED;
+		return 2;
+	}
+	for (index = 0;
+	     get_redirect_rule_by_index(index, 0, &eport2, iaddr2, sizeof(iaddr2),
+	                                &iport2, &proto2, desc, sizeof(desc),
+	                                0, 0, &timestamp, 0, 0) >= 0;
+	     index++) {
+		if (strcmp(iaddr2, info->mapped_str) == 0 && proto2 == info->protocol &&
+		    (info->int_port == 0 || iport2 == info->int_port) &&
+		    strcmp(desc, info->desc) == 0 && nports < 256)
+			ports[nports++] = eport2;
+	}
+	if (nports == 0)
+		return 0; /* RFC 6887: deleting an absent mapping succeeds */
+	d = pcp_relay_snapshot(info, 0);
+	if (!d) {
+		info->result_code = PCP_ERR_NO_RESOURCES;
+		return 2;
+	}
+	d->remaining = nports;
+	for (i = 0; i < nports; i++) {
+		if (!relay_udp_delete(&info->relay_ctx, RELAY_ORIGIN_PCP, ports[i],
+		                      info->protocol, pcp_relay_complete, d)) {
+			d->result = PCP_ERR_NO_RESOURCES;
+			if (--d->remaining == 0) {
+				d->info.result_code = d->result;
+				d->info.ext_port = 0;
+				pcp_relay_send_response(&info->relay_ctx, d);
+				free(d);
+			}
+		}
+	}
+	info->relay_deferred = 1;
+	return 1;
+}
+#endif /* ENABLE_UPNP_RELAY */
 
 static int ValidatePCPMsg(pcp_info_t *pcp_msg_info)
 {
@@ -1347,6 +1640,20 @@ static int processPCPRequest(void * req, int req_size, pcp_info_t *pcp_msg_info)
 	/* start with PCP_SUCCESS as result code,
 	 * if everything is OK value will be unchanged */
 	pcp_msg_info->result_code = PCP_SUCCESS;
+
+#ifdef ENABLE_UPNP_RELAY
+	/* Phase 2 relays NAT44 MAP only. PEER / SADSCP stay local and would break
+	 * the upstream-cascade invariant, so reject them while cascade is on. */
+	if (relay_cascade_enabled() &&
+	    (pcp_msg_info->opcode == PCP_OPCODE_PEER
+#ifdef PCP_SADSCP
+	     || pcp_msg_info->opcode == PCP_OPCODE_SADSCP
+#endif
+	    )) {
+		pcp_msg_info->result_code = PCP_ERR_UNSUPP_OPCODE;
+		return 1;
+	}
+#endif
 
 	remainingSize = req_size;
 
@@ -1688,6 +1995,22 @@ int ProcessIncomingPCPPacket(int s, unsigned char *buff, int len,
 		return 0;
 	}
 
+#ifdef ENABLE_UPNP_RELAY
+	if (relay_cascade_enabled()) {
+		memset(&pcp_msg_info.relay_ctx, 0, sizeof(pcp_msg_info.relay_ctx));
+		pcp_msg_info.relay_ctx.fd = s;
+		pcp_msg_info.relay_ctx.peerlen = (socklen_t)
+			((senderaddr->sa_family == AF_INET) ? sizeof(struct sockaddr_in)
+			                                    : sizeof(struct sockaddr_in6));
+		memcpy(pcp_msg_info.relay_ctx.peer, senderaddr, pcp_msg_info.relay_ctx.peerlen);
+		if (receiveraddr)
+			memcpy(pcp_msg_info.relay_ctx.receiver, receiveraddr, sizeof(*receiveraddr));
+		pcp_msg_info.relay_ctx.req_len = (len < (int)sizeof(pcp_msg_info.relay_ctx.req))
+			? len : (int)sizeof(pcp_msg_info.relay_ctx.req);
+		memcpy(pcp_msg_info.relay_ctx.req, buff, (size_t)pcp_msg_info.relay_ctx.req_len);
+	}
+#endif
+
 	if(sockaddr_to_string(senderaddr, addr_str, sizeof(addr_str)))
 		syslog(LOG_DEBUG, "PCP request received from %s %dbytes",
 		       addr_str, len);
@@ -1714,7 +2037,11 @@ int ProcessIncomingPCPPacket(int s, unsigned char *buff, int len,
 	}
 
 	if (processPCPRequest(buff, len, &pcp_msg_info) ) {
-
+#ifdef ENABLE_UPNP_RELAY
+		/* The relay callback sends this response after upstream completion. */
+		if (pcp_msg_info.relay_deferred)
+			return 0;
+#endif
 		createPCPResponse(buff, &pcp_msg_info);
 
 		/* ANNOUNCE has no opcode payload or response options.  Keep

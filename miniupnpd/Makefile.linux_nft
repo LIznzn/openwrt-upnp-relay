@@ -66,7 +66,7 @@ include $(SRCDIR)/objects.mk
 # sources in the netfilter_nft/ directory
 NETFILTEROBJS = nftnlrdr.o nftpinhole.o nfct_get.o nftnlrdr_misc.o
 
-ALLOBJS = $(BASEOBJS) $(LNXOBJS) $(NETFILTEROBJS) $(OTHEROBJS)
+ALLOBJS = $(BASEOBJS) $(LNXOBJS) $(NETFILTEROBJS) $(OTHEROBJS) $(RELAYOBJS)
 
 NFT_SCRIPTS = $(addprefix $(SRCDIR)/netfilter_nft/scripts/, \
 	nft_init.sh nft_removeall.sh nft_flush.sh nft_delete_chain.sh)
@@ -142,6 +142,9 @@ config.mk config.h:	$(SRCDIR)/configure $(SRCDIR)/VERSION
 
 %.o:	$(SRCDIR)/netfilter_nft/%.c $(DEPDIR)/%.d | $(DEPDIR)
 	$(CC) -c $(DEPFLAGS) $(CFLAGS) $(CPPFLAGS) $< -o $@
+
+upnp_relay/%.o:	$(SRCDIR)/upnp_relay/%.c | $(DEPDIR)
+	$(CC) -c $(CFLAGS) $(CPPFLAGS) -pthread $< -o $@
 
 
 DEPFILES := $(ALLOBJS:%.o=$(DEPDIR)/%.d)

@@ -1,6 +1,6 @@
 # common targets for linux Makefile's
 
-miniupnpd:	$(BASEOBJS) $(LNXOBJS) $(NETFILTEROBJS)
+miniupnpd:	$(BASEOBJS) $(LNXOBJS) $(NETFILTEROBJS) $(RELAYOBJS)
 
 testupnpdescgen:	testupnpdescgen.o upnpdescgen.o
 

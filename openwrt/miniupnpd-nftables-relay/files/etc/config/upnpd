@@ -1,0 +1,38 @@
+config upnpd config
+	option enabled		1
+	option enable_upnp	1
+	option enable_natpmp	1
+	option secure_mode	1
+	option log_output	0
+	option download		1024
+	option upload		512
+#by default, looked up dynamically from ubus
+#	option external_iface	wan
+	option internal_iface	lan
+	option port		5000
+	option upnp_lease_file	/var/run/miniupnpd.leases
+	option igdv1		0
+	option ext_allow_private_ipv4 \'1\'
+
+# UPnP-Relay options (LuCI "实验性设置" tab)
+	option cascade		1
+	option public_ip	1
+	option upstream_timeout_ms	1500
+	option upstream_discovery_ms	1000
+	option upstream_cache_ttl_s	600
+	option workers		4
+	option shutdown_timeout_ms	2000
+
+config perm_rule
+	option action		allow
+	option ext_ports	1024-65535
+	option int_addr		0.0.0.0/0	# Does not override secure_mode
+	option int_ports	1024-65535
+	option comment		"Allow high ports"
+
+config perm_rule
+	option action		deny
+	option ext_ports	0-65535
+	option int_addr		0.0.0.0/0
+	option int_ports	0-65535
+	option comment		"Default deny"

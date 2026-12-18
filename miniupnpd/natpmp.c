@@ -29,7 +29,213 @@
 #include "portinuse.h"
 #include "asyncsendto.h"
 
+#ifdef ENABLE_UPNP_RELAY
+#include "upnp_relay/relay.h"
+#endif
+
 #ifdef ENABLE_NATPMP
+
+#ifdef ENABLE_UPNP_RELAY
+/* ---------------------------------------------------------------- Phase 2 NAT-PMP relay */
+
+struct natpmp_deferred {
+	int op;                 /* 1 = add, 2 = delete */
+	unsigned short eport;   /* assigned external port (add) */
+	int remaining;          /* >1 when one request deletes several mappings */
+	uint8_t result;
+};
+
+static uint8_t
+natpmp_relay_status(int status)
+{
+	if (status == 0)
+		return 0;
+	if (status == 718 || status == 729)
+		return 4;       /* Out of resources / conflict */
+	if (status == 606 || status == 401)
+		return 2;       /* Not Authorized / Refused */
+	return 3;               /* Network failure (including timeout) */
+}
+
+static void
+natpmp_relay_send_response(int fd, const unsigned char *peer, unsigned int peerlen,
+                           const unsigned char *req, uint8_t result,
+                           unsigned short eport, uint32_t lifetime)
+{
+	unsigned char resp[16];
+
+	memset(resp, 0, sizeof(resp));
+	resp[0] = 0;
+	resp[1] = (unsigned char)(128 + req[1]);
+	resp[3] = result;
+	if (epoch_origin == 0)
+		epoch_origin = startup_time;
+	WRITENU32(resp + 4, upnp_time() - epoch_origin);
+	if (((req[1] - 1) & ~1) == 0) {
+		WRITENU16(resp + 8, READNU16(req + 4));
+		WRITENU16(resp + 10, eport);
+		WRITENU32(resp + 12, lifetime);
+		if (sendto_or_schedule(fd, resp, sizeof(resp), 0,
+		                       (const struct sockaddr *)peer, (socklen_t)peerlen) < 0)
+			syslog(LOG_ERR, "sendto(natpmp-relay): %m");
+	}
+}
+
+static void
+natpmp_relay_complete(const struct relay_udp_ctx *ctx, int status, void *opaque)
+{
+	struct natpmp_deferred *d = opaque;
+	uint8_t result;
+
+	if (!d)
+		return;
+	result = natpmp_relay_status(status);
+	if (d->result == 0)
+		d->result = result;
+	if (--d->remaining > 0)
+		return;
+	natpmp_relay_send_response(ctx->fd, ctx->peer,
+	                           ctx->peerlen, ctx->req, d->result,
+	                           d->result == 0 ? d->eport : 0,
+	                           d->result == 0 ? READNU32(ctx->req + 8) : 0);
+	free(d);
+}
+
+/* Pick a port with the same ACL / same-tuple rules as the native NAT-PMP path,
+ * but without touching the local rule table (two-phase commit). */
+static int
+natpmp_relay_pick_port(unsigned short *out, struct sockaddr_in *sender,
+                       unsigned short iport, int proto, const char *iaddr,
+                       unsigned short requested)
+{
+	unsigned short e = requested;
+	int tries;
+
+	if (upnp_get_redirection_infos_by_ituple(iport, iaddr, proto, &e,
+	                                         NULL, 0, NULL, 0, NULL) != 0)
+		e = requested;
+	if (e == 0)
+		e = (unsigned short)(49152 + (random() & 16383));
+	for (tries = 0; tries < 65536; tries++) {
+		char iaddr_old[INET6_ADDRSTRLEN];
+		unsigned short iport_old;
+		int r;
+
+		if (!check_upnp_rule_against_permissions(upnppermlist, num_upnpperm,
+		                                         e, sender->sin_addr, iport, "NAT-PMP")) {
+			e++;
+			if (e == 0)
+				e++;
+			continue;
+		}
+		r = get_redirect_rule(ext_if_name, e, proto, iaddr_old, sizeof(iaddr_old),
+		                      &iport_old, NULL, 0, NULL, 0, NULL, 0, 0);
+		if (r == 0 && (strcmp(iaddr_old, iaddr) != 0 || iport_old != iport)) {
+			e++;
+			if (e == 0)
+				e++;
+			continue;
+		}
+		*out = e;
+		return 0;
+	}
+	return -1;
+}
+
+/* Returns 1 when the request was taken over by the relay (no immediate reply). */
+static int
+natpmp_relay_handle(int s, const unsigned char *req, int len,
+                    struct sockaddr_in *sender)
+{
+	struct relay_udp_ctx ctx;
+	struct natpmp_deferred *d;
+	char iaddr[INET_ADDRSTRLEN];
+	unsigned short iport, eport = 0;
+	uint32_t lifetime;
+	int proto, nports = 0;
+	unsigned short ports[256];
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.fd = s;
+	ctx.peerlen = sizeof(*sender);
+	memcpy(&ctx.peer, sender, sizeof(*sender));
+	ctx.req_len = (len < (int)sizeof(ctx.req)) ? len : (int)sizeof(ctx.req);
+	memcpy(ctx.req, req, (size_t)ctx.req_len);
+	if (!inet_ntop(AF_INET, &sender->sin_addr, iaddr, sizeof(iaddr)))
+		return 0;
+	iport = READNU16(req + 4);
+	lifetime = READNU32(req + 8);
+	proto = (req[1] == 1) ? IPPROTO_UDP : IPPROTO_TCP;
+	d = calloc(1, sizeof(*d));
+	if (!d)
+		return 0;
+
+	if (lifetime > 0) {
+		char desc[64];
+		if (iport == 0 || natpmp_relay_pick_port(&eport, sender, iport,
+		                                         proto, iaddr, READNU16(req + 6)) < 0) {
+			natpmp_relay_send_response(s, (const unsigned char *)sender, sizeof(*sender),
+			                           req, iport == 0 ? 2 : 4, 0, 0);
+			free(d);
+			return 1;
+		}
+		snprintf(desc, sizeof(desc), "NAT-PMP %hu %s", eport, proto_itoa(proto));
+		d->op = 1;
+		d->eport = eport;
+		d->remaining = 1;
+		if (!relay_udp_add(&ctx, RELAY_ORIGIN_NATPMP, eport, proto, iaddr,
+		                   iport, lifetime, desc, 0,
+		                   natpmp_relay_complete, d)) {
+			natpmp_relay_send_response(s, (const unsigned char *)sender, sizeof(*sender),
+			                           req, 3, 0, 0);
+			free(d);
+		}
+		return 1;
+	}
+
+	/* RFC 6886 3.4: requested lifetime 0 removes this client's mappings. */
+	{
+		int index;
+		unsigned short eport2, iport2;
+		char iaddr2[INET6_ADDRSTRLEN];
+		int proto2;
+		char desc[64];
+		unsigned int timestamp;
+
+		for (index = 0;
+		     get_redirect_rule_by_index(index, 0, &eport2, iaddr2, sizeof(iaddr2),
+		                                &iport2, &proto2, desc, sizeof(desc),
+		                                0, 0, &timestamp, 0, 0) >= 0;
+		     index++) {
+			if (strcmp(iaddr2, iaddr) == 0 && proto2 == proto &&
+			    strncmp(desc, "NAT-PMP", 7) == 0 &&
+			    (iport == 0 || iport == iport2) && nports < 256)
+				ports[nports++] = eport2;
+		}
+	}
+	if (nports == 0) {
+		/* RFC 6886: deleting an absent mapping succeeds. */
+		natpmp_relay_send_response(s, (const unsigned char *)sender, sizeof(*sender),
+		                           req, 0, 0, 0);
+		free(d);
+		return 1;
+	}
+	d->op = 2;
+	d->remaining = nports;
+	for (nports--; nports >= 0; nports--) {
+		if (!relay_udp_delete(&ctx, RELAY_ORIGIN_NATPMP, ports[nports], proto,
+		                      natpmp_relay_complete, d)) {
+			d->result = 3;
+			if (--d->remaining == 0) {
+				natpmp_relay_send_response(s, (const unsigned char *)sender, sizeof(*sender),
+				                           req, d->result, 0, 0);
+				free(d);
+			}
+		}
+	}
+	return 1;
+}
+#endif /* ENABLE_UPNP_RELAY */
 
 int OpenAndConfNATPMPSocket(in_addr_t addr)
 {
@@ -99,6 +305,15 @@ static void FillPublicAddressResponse(unsigned char * resp, in_addr_t senderaddr
 	struct in_addr addr;
 	char tmp[16];
 	UNUSED(senderaddr);
+
+#ifdef ENABLE_UPNP_RELAY
+	/* Phase 2: answer with the cached upstream external address. */
+	{
+		const char *relay_ip = relay_public_ip_cached();
+		if (relay_ip && inet_pton(AF_INET, relay_ip, resp + 8) == 1)
+			return;
+	}
+#endif
 
 	if(use_ext_ip_addr) {
         inet_pton(AF_INET, use_ext_ip_addr, resp+8);
@@ -245,6 +460,13 @@ void ProcessIncomingNATPMPPacket(int s, unsigned char *msg_buff, int len,
 		/* discarding NAT-PMP responses silently */
 		return;
 	}
+#ifdef ENABLE_UPNP_RELAY
+	/* Phase 2: NAT-PMP MAP requests follow the same two-phase path as SOAP.
+	 * The helper sends the UDP response itself once upstream has answered. */
+	if (relay_cascade_enabled() && (req[1] == 1 || req[1] == 2) &&
+	    natpmp_relay_handle(s, req, n, senderaddr) == 1)
+		return;
+#endif
 	memset(resp, 0, sizeof(resp));
 	resplen = 8;
 	resp[1] = 128 + req[1];	/* response OPCODE is request OPCODE + 128 */

@@ -74,6 +74,9 @@
 #include "getifaddr.h"
 #include "upnpsoap.h"
 #include "options.h"
+#ifdef ENABLE_UPNP_RELAY
+#include "upnp_relay/relay.h"
+#endif /* ENABLE_UPNP_RELAY */
 #include "minissdp.h"
 #include "upnpredirect.h"
 #include "upnppinhole.h"
@@ -1499,6 +1502,29 @@ init(int argc, char * * argv, struct runtime_vars * v)
 		{
 			switch(ary_options[i].id)
 			{
+#ifdef ENABLE_UPNP_RELAY
+			case UPNPRELAY_CASCADE:
+				relay_cfg.cascade = (atoi(ary_options[i].value) != 0) ? 1 : 0;
+				break;
+			case UPNPRELAY_PUBLIC_IP:
+				relay_cfg.public_ip = (atoi(ary_options[i].value) != 0) ? 1 : 0;
+				break;
+			case UPNPRELAY_UPSTREAM_TIMEOUT_MS:
+				relay_cfg.upstream_timeout_ms = atoi(ary_options[i].value);
+				break;
+			case UPNPRELAY_UPSTREAM_DISCOVERY_MS:
+				relay_cfg.upstream_discovery_ms = atoi(ary_options[i].value);
+				break;
+			case UPNPRELAY_UPSTREAM_CACHE_TTL_S:
+				relay_cfg.upstream_cache_ttl_s = atoi(ary_options[i].value);
+				break;
+			case UPNPRELAY_WORKERS:
+				relay_cfg.workers = atoi(ary_options[i].value);
+				break;
+			case UPNPRELAY_SHUTDOWN_TIMEOUT_MS:
+				relay_cfg.shutdown_timeout_ms = atoi(ary_options[i].value);
+				break;
+#endif /* ENABLE_UPNP_RELAY */
 			case UPNPEXT_IFNAME:
 				ext_if_name = ary_options[i].value;
 				break;
@@ -2836,6 +2862,14 @@ main(int argc, char * * argv)
 	}
 #endif
 
+#ifdef ENABLE_UPNP_RELAY
+	if (relay_init() < 0) {
+		syslog(LOG_ERR, "upnp-relay: initialization failed");
+		return_code = 1;
+		goto shutdown;
+	}
+#endif /* ENABLE_UPNP_RELAY */
+
 	/* main loop */
 	while(!quitting)
 	{
@@ -2973,10 +3007,27 @@ main(int argc, char * * argv)
 			timeout.tv_usec = 0;
 		}
 #endif /* ENABLE_UPNPPINHOLE */
+#ifdef ENABLE_UPNP_RELAY
+		{
+			int relay_ms = relay_next_timeout_ms();
+			long cur_ms = (long)timeout.tv_sec * 1000L + timeout.tv_usec / 1000L;
+			if (relay_ms >= 0 && relay_ms < cur_ms) {
+				timeout.tv_sec = relay_ms / 1000;
+				timeout.tv_usec = (relay_ms % 1000) * 1000;
+			}
+		}
+#endif /* ENABLE_UPNP_RELAY */
 
 		/* select open sockets (SSDP, HTTP listen, and all HTTP soap sockets) */
 		FD_ZERO(&readset);
 		FD_ZERO(&writeset);
+#ifdef ENABLE_UPNP_RELAY
+		if (relay_event_fd() >= 0)
+		{
+			FD_SET(relay_event_fd(), &readset);
+			max_fd = MAX(max_fd, relay_event_fd());
+		}
+#endif /* ENABLE_UPNP_RELAY */
 
 		if (sudp >= 0)
 		{
@@ -3135,6 +3186,11 @@ main(int argc, char * * argv)
 			syslog(LOG_ERR, "Failed to select open sockets. EXITING");
 			return 1;	/* very serious cause of error */
 		}
+#ifdef ENABLE_UPNP_RELAY
+		if (relay_event_fd() >= 0 && FD_ISSET(relay_event_fd(), &readset))
+			relay_handle_eventfd();
+		relay_tick(upnp_time());
+#endif /* ENABLE_UPNP_RELAY */
 		i = try_sendto(&writeset);
 		if(i < 0) {
 			syslog(LOG_ERR, "try_sendto failed to send %d packets", -i);
@@ -3420,6 +3476,9 @@ main(int argc, char * * argv)
 
 shutdown:
 
+#ifdef ENABLE_UPNP_RELAY
+	relay_shutdown();
+#endif /* ENABLE_UPNP_RELAY */
 	syslog(LOG_NOTICE, "shutting down MiniUPnPd");
 #ifdef USE_SYSTEMD
 	if (v.systemd_notify) {

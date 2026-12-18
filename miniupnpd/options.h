@@ -89,6 +89,15 @@ enum upnpconfigoptions {
 #ifdef IGD_V2
 	UPNPFORCEIGDDESCV1,		/*!< force_igd_desc_v1 */
 #endif
+#ifdef ENABLE_UPNP_RELAY
+	UPNPRELAY_CASCADE,		/*!< upnp_relay_cascade */
+	UPNPRELAY_PUBLIC_IP,		/*!< upnp_relay_public_ip */
+	UPNPRELAY_UPSTREAM_TIMEOUT_MS,	/*!< upnp_relay_upstream_timeout_ms */
+	UPNPRELAY_UPSTREAM_DISCOVERY_MS,	/*!< upnp_relay_upstream_discovery_ms */
+	UPNPRELAY_UPSTREAM_CACHE_TTL_S,	/*!< upnp_relay_upstream_cache_ttl_s */
+	UPNPRELAY_WORKERS,		/*!< upnp_relay_workers */
+	UPNPRELAY_SHUTDOWN_TIMEOUT_MS,	/*!< upnp_relay_shutdown_timeout_ms */
+#endif
 	UPNPENABLE				/*!< enable_upnp */
 };
 

@@ -35,6 +35,9 @@ enum httpStates {
 	EWaitingForHttpContent,
 	ESendingContinue,
 	ESendingAndClosing,
+#ifdef ENABLE_UPNP_RELAY
+	EWaitingForUpstream,
+#endif
 	EToDelete = 100
 };
 

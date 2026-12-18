@@ -1,4 +1,17 @@
- -= MiniUPnP project =-
+# OpenWrt UPnP Relay Fork
+
+本项目 fork 自 [miniupnp/miniupnp](https://github.com/miniupnp/miniupnp)。
+
+`relay` 分支基于上游 tag `miniupnpd_2_3_13`（`dd2a754bd2c98d64cf603dd510dc045bd3b2288b`），主要改动：
+
+- 在 `miniupnpd/` 中增加级联 UPnP Relay，编译期由 `--enable-upnp-relay` 开关控制；不启用时保持上游原有行为
+- `openwrt/miniupnpd-nftables-relay/`：OpenWrt nftables 核心包
+- `openwrt/luci-app-upnp-relay/`：LuCI 应用
+- `openwrt/luci-i18n-upnp-relay-zh-cn/`：简体中文翻译包
+
+---
+
+-= MiniUPnP project =-
 
 Main author : Thomas BERNARD
 

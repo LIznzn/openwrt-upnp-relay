@@ -1,0 +1,241 @@
+// UPnP-Relay edition of luci.upnp (forked from luci-app-upnp, Apache-2.0)
+// - get_status: same response shape as upstream. The nft rule parser handles
+//   both the "@nh,72,8 ... th dport" and the "ip protocol tcp tcp dport" forms
+//   emitted by nft, and lease lines with or without the RemoteHost field
+//   ("PROTO:eport:rhost:iaddr:iport:expires:desc" vs "PROTO:eport:iaddr:iport:expires:desc").
+// - delete_rule: instead of "sed lease line + restart service", resolves the
+//   clicked rule (the "num" reported by get_status) from the live nft chain and
+//   sends a standard SOAP DeletePortMapping request to the local miniupnpd SOAP
+//   endpoint on the LAN address. The daemon deletes the mapping upstream first
+//   and then locally, without restarting and without touching other mappings.
+
+'use strict';
+
+import { open, popen } from 'fs';
+import { connect } from 'ubus';
+import { cursor } from 'uci';
+import * as socket from 'socket';
+
+const ubus = connect();
+
+function parse_lease(line) {
+	line = trim(line);
+	if (!length(line))
+		return null;
+
+	const parts = split(line, ':');
+	let proto, eport, intaddr, intport, expires, desc = '';
+
+	if (length(parts) >= 7 && match(parts[3], /\./)) {
+		// PROTO:eport:rhost:iaddr:iport:expires:desc
+		proto = uc(parts[0]);
+		eport = +parts[1];
+		intaddr = arrtoip(iptoarr(parts[3]));
+		intport = +parts[4];
+		expires = +parts[5] - timelocal(localtime());
+		for (let i = 6; i < length(parts); i++)
+			desc += (i > 6 ? ':' : '') + parts[i];
+	} else if (length(parts) >= 6) {
+		// PROTO:eport:iaddr:iport:expires:desc
+		proto = uc(parts[0]);
+		eport = +parts[1];
+		intaddr = arrtoip(iptoarr(parts[2]));
+		intport = +parts[3];
+		expires = +parts[4] - timelocal(localtime());
+		for (let i = 5; i < length(parts); i++)
+			desc += (i > 5 ? ':' : '') + parts[i];
+	} else {
+		return null;
+	}
+
+	if (!proto || !(eport > 0))
+		return null;
+
+	return {
+		proto,
+		extport: eport,
+		intaddr,
+		intport,
+		expires,
+		description: trim(desc)
+	};
+}
+
+function get_lan_ip(uci) {
+	let ip = uci.get('network', 'lan', 'ipaddr');
+
+	if (ip) {
+		ip = split(ip, '/', 2)[0];
+		if (match(ip, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/))
+			return ip;
+	}
+
+	const p = popen("ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@[\"ipv4-address\"][0].address' 2>/dev/null");
+	if (p) {
+		const line = trim(p.read('line') ?? '');
+		p.close();
+		if (length(line) && match(line, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/))
+			return line;
+	}
+
+	return null;
+}
+
+function fetch_rules() {
+	const rules = [];
+	const nft = popen('nft --handle list chain inet fw4 upnp_prerouting 2>/dev/null');
+
+	if (nft) {
+		let num = 1;
+		for (let line = nft.read('line'); length(line); line = nft.read('line')) {
+			let proto = null, extport = 0, intaddr = null, intport = 0;
+			let m = match(line, /^\t\tiif ".+" @nh,72,8 (0x6|0x11) th dport ([0-9]+) dnat ip to ([0-9.]+):([0-9]+)/);
+
+			if (m) {
+				proto = (m[1] == '0x6') ? 'TCP' : 'UDP';
+				extport = +m[2];
+				intaddr = m[3];
+				intport = +m[4];
+			} else {
+				m = match(line, /^\t\tiif ".+" ip protocol (tcp|udp) [a-z]+ dport ([0-9]+) .*dnat ip to ([0-9.]+):([0-9]+)/);
+				if (m) {
+					proto = uc(m[1]);
+					extport = +m[2];
+					intaddr = m[3];
+					intport = +m[4];
+				}
+			}
+
+			if (proto) {
+				push(rules, {
+					num: `${num}`,
+					proto,
+					extport,
+					intaddr: arrtoip(iptoarr(intaddr)),
+					intport,
+					descr: ''
+				});
+				num++;
+			}
+		}
+		nft.close();
+	}
+
+	return rules;
+}
+
+function soap_delete(ip, port, proto, eport) {
+	const svc = 'urn:schemas-upnp-org:service:WANIPConnection:2';
+	const body = '<?xml version="1.0"?>\r\n' +
+		'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>' +
+		'<u:DeletePortMapping xmlns:u="' + svc + '">' +
+		'<NewRemoteHost></NewRemoteHost>' +
+		'<NewExternalPort>' + eport + '</NewExternalPort>' +
+		'<NewProtocol>' + proto + '</NewProtocol>' +
+		'</u:DeletePortMapping></s:Body></s:Envelope>';
+	const req = 'POST /ctl/IPConn HTTP/1.1\r\n' +
+		'Host: ' + ip + ':' + port + '\r\n' +
+		'Connection: close\r\n' +
+		'Content-Type: text/xml; charset="utf-8"\r\n' +
+		'SOAPAction: "' + svc + '#DeletePortMapping"\r\n' +
+		'Content-Length: ' + length(body) + '\r\n\r\n' + body;
+
+	const s = socket.create(socket.AF_INET, socket.SOCK_STREAM, 0);
+	let resp = '';
+	let error = null;
+
+	try {
+		s.connect(ip, +port);
+		s.send(req);
+		for (;;) {
+			const chunk = s.recv(4096);
+			if (!length(chunk))
+				break;
+			resp += chunk;
+		}
+	} catch (e) {
+		error = e;
+	}
+
+	s.close();
+
+	return error ? '' : resp;
+}
+
+const methods = {
+	get_status: {
+		call: function(req) {
+			const uci = cursor();
+			const rules = fetch_rules();
+			const leases = [];
+
+			const leasefile = open(uci.get('upnpd', 'config', 'upnp_lease_file'), 'r');
+
+			if (leasefile) {
+				for (let line = leasefile.read('line'); length(line); line = leasefile.read('line')) {
+					const lease = parse_lease(line);
+					if (lease)
+						push(leases, lease);
+				}
+
+				leasefile.close();
+			}
+
+			return ubus.defer('luci-rpc', 'getHostHints', {}, function(rc, host_hints) {
+				for (let rule in rules) {
+					for (let lease in leases) {
+						if (lease.proto == rule.proto &&
+						    lease.intaddr == rule.intaddr &&
+						    lease.intport == rule.intport &&
+						    lease.extport == rule.extport)
+						{
+							rule.descr = lease.description;
+							rule.expires = lease.expires;
+							break;
+						}
+					}
+
+					for (let mac, hint in host_hints) {
+						if (rule.intaddr in hint.ipaddrs) {
+							rule.host_hint = hint.name;
+							break;
+						}
+					}
+				}
+
+				req.reply({ rules });
+			});
+		}
+	},
+
+	delete_rule: {
+		args: { token: 'token' },
+		call: function(req) {
+			const idx = +req.args?.token;
+
+			if (!(idx > 0))
+				return { result: 'Bad request' };
+
+			const rules = fetch_rules();
+			if (!(idx <= length(rules)))
+				return { result: 'Bad request' };
+
+			const rule = rules[idx - 1];
+			const uci = cursor();
+			const port = +uci.get('upnpd', 'config', 'port') || 5000;
+			const lanip = get_lan_ip(uci);
+
+			if (!lanip)
+				return { result: 'Failed: no LAN address' };
+
+			const resp = soap_delete(lanip, port, rule.proto, rule.extport);
+
+			if (match(resp, /^HTTP\/1\.[01] 200/))
+				return { result: 'OK' };
+
+			return { result: 'Failed: SOAP error' };
+		}
+	}
+};
+
+return { 'luci.upnp': methods };
